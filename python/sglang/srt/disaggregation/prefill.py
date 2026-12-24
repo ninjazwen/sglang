@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 from functools import partial
 from http import HTTPStatus
@@ -694,7 +695,10 @@ class PrefillBootstrapQueue:
             req_of=lambda waiter: waiter[0],
         )
         if envs.SGLANG_DISAGG_STAGING_BUFFER.get():
-            if self.is_mla_backend:
+            if (
+                self.is_mla_backend
+                and get_disagg().pd_data_plane != "codec-staging"
+            ):
                 raise RuntimeError(
                     "SGLANG_DISAGG_STAGING_BUFFER is designed for non-MLA models "
                     "(e.g. GQA, MHA). MLA models should not set this flag."
@@ -872,6 +876,15 @@ class PrefillBootstrapQueue:
             DisaggregationMode.PREFILL,
             self.scheduler.server_args,
             self.is_mla_backend,
+        )
+        # Codec data plane: hand the serving pool views to a backend that
+        # reads pages itself; stock managers ignore this.
+        kv_manager.bind_kv_source(
+            kv_pool=self.scheduler.token_to_kv_pool_allocator.get_kvcache(),
+            req_to_token_pool=self.scheduler.req_to_token_pool,
+            hf_text_config=(
+                self.scheduler.tp_worker.model_runner.model_config.hf_config
+            ),
         )
         # main_kv_page_row implies the Mooncake manager, the only one that packs.
         if kv_args.main_kv_page_row and kv_args.draft_kv_head_num:
@@ -1136,6 +1149,7 @@ class PrefillBootstrapQueue:
     def resume_memory_occupation(self):
         if hasattr(self.kv_manager, "register_buffer_to_engine"):
             self.kv_manager.register_buffer_to_engine()
+
 
 
 class SchedulerDisaggregationPrefillMixin:
@@ -2728,6 +2742,9 @@ class SchedulerDisaggregationPrefillMixin:
             )
         else:
             segments = [(start_idx, end_idx)]
+
+        sender = req.disagg_kv_sender
+        sender.bind_source_slot(int(req.kv.req_pool_idx))
 
         for seg_start, seg_end in segments:
             is_final_segment = seg_end == end_idx
